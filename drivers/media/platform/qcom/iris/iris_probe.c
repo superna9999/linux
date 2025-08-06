@@ -15,6 +15,7 @@
 #include "iris_buffer.h"
 #include "iris_core.h"
 #include "iris_ctrls.h"
+#include "iris_firmware.h"
 #include "iris_instance.h"
 #include "iris_vidc.h"
 
@@ -257,9 +258,17 @@ static int iris_init_cb_devs(struct iris_core *core)
 
 	core->p_dev = dev;
 
+	dev = iris_create_cb_dev(core, "video-firmware");
+	if (IS_ERR(dev))
+		goto unreg_np_dev;
+
+	core->fw_dev = dev;
+
 	return 0;
 
 unreg_np_dev:
+	if (core->fw_dev)
+		platform_device_unregister(to_platform_device(core->fw_dev));
 	if (core->np_dev)
 		platform_device_unregister(to_platform_device(core->np_dev));
 	core->np_dev = NULL;
@@ -273,6 +282,8 @@ static void iris_deinit_cb_devs(struct iris_core *core)
 		platform_device_unregister(to_platform_device(core->p_dev));
 	if (core->np_dev)
 		platform_device_unregister(to_platform_device(core->np_dev));
+	if (core->fw_dev)
+		platform_device_unregister(to_platform_device(core->fw_dev));
 }
 
 static int iris_register_video_device(struct iris_core *core, enum domain_type type)
@@ -376,6 +387,8 @@ static void iris_remove(struct platform_device *pdev)
 	v4l2_device_unregister(&core->v4l2_dev);
 
 	iris_unreserve_iova_region(core->dev, core->iova_state);
+
+	iris_deinit_cb_devs(core);
 }
 
 static void iris_sys_error_handler(struct work_struct *work)
@@ -454,9 +467,13 @@ static int iris_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unresv_iova_region;
 
+	ret = iris_fw_init(core);
+	if (ret)
+		goto err_destroy_cb_devs;
+
 	ret = v4l2_device_register(dev, &core->v4l2_dev);
 	if (ret)
-		goto err_unresv_iova_region;
+		goto err_destroy_cb_devs;
 
 	ret = iris_register_video_device(core, DECODER);
 	if (ret)
@@ -491,6 +508,8 @@ err_vdev_unreg_dec:
 	video_unregister_device(core->vdev_dec);
 err_v4l2_unreg:
 	v4l2_device_unregister(&core->v4l2_dev);
+err_destroy_cb_devs:
+	iris_deinit_cb_devs(core);
 err_unresv_iova_region:
 	iris_unreserve_iova_region(dev, core->iova_state);
 

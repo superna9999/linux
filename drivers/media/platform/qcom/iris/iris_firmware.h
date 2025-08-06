@@ -8,8 +8,16 @@
 
 struct iris_core;
 
+struct iris_firmware_state {
+	phys_addr_t mem_phys;
+	size_t mem_size;
+	bool mapped;
+};
+
+int iris_fw_init(struct iris_core *core);
 int iris_fw_load(struct iris_core *core);
 int iris_fw_unload(struct iris_core *core);
 int iris_set_hw_state(struct iris_core *core, bool resume);
+
 
 #endif

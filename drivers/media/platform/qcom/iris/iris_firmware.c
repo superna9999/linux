@@ -6,7 +6,9 @@
 #include <linux/firmware.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/iommu.h>
 #include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
@@ -14,6 +16,20 @@
 #include "iris_firmware.h"
 
 #define IRIS_PAS_ID				9
+
+#define WRAPPER_TZ_BASE_OFFS		0x000C0000
+
+#define WRAPPER_TZ_XTSS_SW_RESET	(WRAPPER_TZ_BASE_OFFS + 0x1000)
+#define WRAPPER_XTSS_SW_RESET_BIT	BIT(0)
+
+#define WRAPPER_CPA_START_ADDR		(WRAPPER_TZ_BASE_OFFS + 0x1020)
+#define WRAPPER_CPA_END_ADDR		(WRAPPER_TZ_BASE_OFFS + 0x1024)
+#define WRAPPER_FW_START_ADDR		(WRAPPER_TZ_BASE_OFFS + 0x1028)
+#define WRAPPER_FW_END_ADDR		(WRAPPER_TZ_BASE_OFFS + 0x102C)
+#define WRAPPER_NONPIX_START_ADDR	(WRAPPER_TZ_BASE_OFFS + 0x1030)
+#define WRAPPER_NONPIX_END_ADDR		(WRAPPER_TZ_BASE_OFFS + 0x1034)
+
+#define IRIS_FW_START_ADDR		0x0
 
 /* Detect Gen2 firmware by scanning the blob for:
  *   QC_IMAGE_VERSION_STRING=<version>
@@ -171,6 +187,72 @@ static void iris_detect_firmware(struct iris_core *core, const char *fw_name,
 	core->iris_firmware_desc = desc;
 }
 
+static void iris_reset_cpu_no_tz(struct iris_core *core)
+{
+	struct iris_firmware_state *state = dev_get_drvdata(core->fw_dev);
+
+	writel(0, core->reg_base + WRAPPER_FW_START_ADDR);
+	writel(state->mem_size, core->reg_base + WRAPPER_FW_END_ADDR);
+	writel(0, core->reg_base + WRAPPER_CPA_START_ADDR);
+	writel(state->mem_size, core->reg_base + WRAPPER_CPA_END_ADDR);
+	writel(state->mem_size, core->reg_base + WRAPPER_NONPIX_START_ADDR);
+	writel(state->mem_size, core->reg_base + WRAPPER_NONPIX_END_ADDR);
+
+	/* Bring XTSS out of reset */
+	writel(0, core->reg_base + WRAPPER_TZ_XTSS_SW_RESET);
+}
+
+static int iris_set_hw_state_no_tz(struct iris_core *core, bool resume)
+{
+	if (resume)
+		iris_reset_cpu_no_tz(core);
+	else
+		writel(WRAPPER_XTSS_SW_RESET_BIT, core->reg_base + WRAPPER_TZ_XTSS_SW_RESET);
+
+	return 0;
+}
+
+static int iris_boot_no_tz(struct iris_core *core)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(core->fw_dev);
+	struct iris_firmware_state *state = dev_get_drvdata(core->fw_dev);
+	int ret;
+
+	ret = iommu_map(domain, IRIS_FW_START_ADDR,
+			state->mem_phys, state->mem_size,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+	if (ret) {
+		dev_err(core->fw_dev, "could not map video firmware region: %d\n", ret);
+		return ret;
+	}
+
+	state->mapped = true;
+
+	iris_reset_cpu_no_tz(core);
+
+	return 0;
+}
+
+static int iris_fw_unload_no_tz(struct iris_core *core)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(core->fw_dev);
+	struct iris_firmware_state *state = dev_get_drvdata(core->fw_dev);
+	size_t ret;
+
+	writel(WRAPPER_XTSS_SW_RESET_BIT, core->reg_base + WRAPPER_TZ_XTSS_SW_RESET);
+
+	if (state->mapped) {
+		ret = iommu_unmap(domain, IRIS_FW_START_ADDR, state->mem_size);
+
+		if (ret != state->mem_size)
+			dev_err(core->fw_dev, "failed to unmap firmware\n");
+		else
+			state->mapped = false;
+	}
+
+	return 0;
+}
+
 static int iris_load_fw_to_memory(struct iris_core *core)
 {
 	const struct iris_firmware_desc *desc = NULL;
@@ -209,8 +291,18 @@ static int iris_load_fw_to_memory(struct iris_core *core)
 
 	memset(mem_virt, 0, res_size);
 
-	ret = qcom_mdt_load(dev, firmware, fw_name,
-			    IRIS_PAS_ID, mem_virt, mem_phys, res_size, NULL);
+	if (!core->fw_dev)
+		ret = qcom_mdt_load(dev, firmware, fw_name,
+				    IRIS_PAS_ID, mem_virt, mem_phys, res_size, NULL);
+	else {
+		struct iris_firmware_state *state = dev_get_drvdata(core->fw_dev);
+
+		state->mem_phys = mem_phys;
+		state->mem_size = res_size;
+
+		ret = qcom_mdt_load_no_init(dev, firmware, fw_name,
+					    mem_virt, mem_phys, res_size, NULL);
+	}
 
 	if (!ret)
 		iris_detect_firmware(core, fw_name, mem_virt, res_size, desc);
@@ -230,6 +322,14 @@ int iris_fw_load(struct iris_core *core)
 	ret = iris_load_fw_to_memory(core);
 	if (ret) {
 		dev_err(core->dev, "firmware download failed %d\n", ret);
+		return ret;
+	}
+
+	if (core->fw_dev) {
+		ret = iris_boot_no_tz(core);
+		if (ret)
+			dev_err(core->dev, "boot failed: %d\n", ret);
+
 		return ret;
 	}
 
@@ -257,10 +357,32 @@ int iris_fw_load(struct iris_core *core)
 
 int iris_fw_unload(struct iris_core *core)
 {
+	if (core->fw_dev)
+		return iris_fw_unload_no_tz(core);
+
 	return qcom_pas_shutdown(IRIS_PAS_ID);
 }
 
 int iris_set_hw_state(struct iris_core *core, bool resume)
 {
+	if (core->fw_dev)
+		return iris_set_hw_state_no_tz(core, resume);
+
 	return qcom_pas_set_remote_state(resume, 0);
+}
+
+int iris_fw_init(struct iris_core *core)
+{
+	struct iris_firmware_state *state;
+
+	if (!core->fw_dev)
+		return 0;
+
+	state = devm_kzalloc(core->fw_dev, sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+
+	dev_set_drvdata(core->fw_dev, state);
+
+	return 0;
 }
