@@ -358,6 +358,16 @@ static const struct platform_inst_fw_cap inst_fw_cap_milos_enc[] = {
 		.set = iris_set_entropy_mode_gen2,
 	},
 	{
+		.cap_id = TRANSFORM_8X8,
+		.min = 0,
+		.max = 1,
+		.step_or_mask = 1,
+		.value = 1,
+		.hfi_id = HFI_PROP_8X8_TRANSFORM,
+		.flags = CAP_FLAG_OUTPUT_PORT,
+		.set = iris_set_transform_8x8_gen2,
+	},
+	{
 		.cap_id = MIN_FRAME_QP_H264,
 		.min = MIN_QP_8BIT,
 		.max = MAX_QP,
