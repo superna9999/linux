@@ -64,6 +64,9 @@ static int iris_add_session(struct iris_inst *inst)
 
 	guard(mutex)(&core->lock);
 
+	if (core->removing)
+		return -ENODEV;
+
 	list_for_each_entry(iter, &core->instances, list)
 		count++;
 
@@ -162,18 +165,28 @@ int iris_open(struct file *filp)
 	else
 		return -EINVAL;
 
+	down_read(&core->pm_ref_rwsem);
+	if (core->removing) {
+		up_read(&core->pm_ref_rwsem);
+		return -ENODEV;
+	}
+
 	ret = pm_runtime_resume_and_get(core->dev);
-	if (ret < 0)
+	if (ret < 0) {
+		up_read(&core->pm_ref_rwsem);
 		return ret;
+	}
 
 	ret = iris_core_init(core);
 	if (ret) {
 		dev_err(core->dev, "core init failed\n");
 		pm_runtime_put_sync(core->dev);
+		up_read(&core->pm_ref_rwsem);
 		return ret;
 	}
 
 	pm_runtime_put_sync(core->dev);
+	up_read(&core->pm_ref_rwsem);
 
 	inst = core->hfi_sys_ops->sys_get_instance();
 	if (!inst)

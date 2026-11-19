@@ -47,6 +47,11 @@ static int iris_set_interconnects(struct iris_inst *inst)
 	int ret;
 
 	mutex_lock(&core->lock);
+	if (core->removing) {
+		ret = -ENODEV;
+		goto exit;
+	}
+
 	list_for_each_entry(instance, &core->instances, list) {
 		if (!instance->max_input_data_size)
 			continue;
@@ -56,6 +61,7 @@ static int iris_set_interconnects(struct iris_inst *inst)
 
 	ret = iris_set_icc_bw(core, total_bw_ddr);
 
+exit:
 	mutex_unlock(&core->lock);
 
 	return ret;
@@ -83,6 +89,11 @@ static int iris_set_clocks(struct iris_inst *inst)
 	int ret;
 
 	mutex_lock(&core->lock);
+	if (core->removing) {
+		ret = -ENODEV;
+		goto exit;
+	}
+
 	list_for_each_entry(instance, &core->instances, list) {
 		if (!instance->max_input_data_size)
 			continue;
@@ -92,6 +103,8 @@ static int iris_set_clocks(struct iris_inst *inst)
 
 	core->power.clk_freq = freq;
 	ret = iris_opp_set_rate(core->dev, freq);
+
+exit:
 	mutex_unlock(&core->lock);
 
 	return ret;
@@ -125,11 +138,20 @@ int iris_scale_power(struct iris_inst *inst)
 	int ret;
 
 	if (pm_runtime_suspended(core->dev)) {
+		down_read(&core->pm_ref_rwsem);
+		if (core->removing) {
+			up_read(&core->pm_ref_rwsem);
+			return -ENODEV;
+		}
+
 		ret = pm_runtime_resume_and_get(core->dev);
-		if (ret < 0)
+		if (ret < 0) {
+			up_read(&core->pm_ref_rwsem);
 			return ret;
+		}
 
 		pm_runtime_put_autosuspend(core->dev);
+		up_read(&core->pm_ref_rwsem);
 	}
 
 	ret = iris_scale_clocks(inst);

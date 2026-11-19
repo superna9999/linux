@@ -130,11 +130,25 @@ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
 {
 	int ret;
 
+	down_read(&core->pm_ref_rwsem);
+	if (core->removing) {
+		up_read(&core->pm_ref_rwsem);
+		return -ENODEV;
+	}
+
 	ret = pm_runtime_resume_and_get(core->dev);
-	if (ret < 0)
+	if (ret < 0) {
+		up_read(&core->pm_ref_rwsem);
 		return ret;
+	}
 
 	mutex_lock(&core->lock);
+	if (core->removing) {
+		mutex_unlock(&core->lock);
+		ret = -ENODEV;
+		goto exit;
+	}
+
 	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt_size);
 	if (ret) {
 		mutex_unlock(&core->lock);
@@ -143,11 +157,13 @@ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
 	mutex_unlock(&core->lock);
 
 	pm_runtime_put_autosuspend(core->dev);
+	up_read(&core->pm_ref_rwsem);
 
 	return 0;
 
 exit:
 	pm_runtime_put_sync(core->dev);
+	up_read(&core->pm_ref_rwsem);
 
 	return ret;
 }
