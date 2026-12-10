@@ -475,10 +475,36 @@ void qcom_snd_headset_jack_cleanup(struct snd_soc_pcm_runtime *rtd)
 }
 EXPORT_SYMBOL_GPL(qcom_snd_headset_jack_cleanup);
 
+/* WCD headset jack detection is attached on the WCD TX links */
+static bool qcom_snd_is_wcd_jack_link(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	if (qcom_snd_is_lpass_cpu_link(rtd)) {
+		switch (cpu_dai->id) {
+		case LPASS_CDC_DMA_TX0 ... LPASS_CDC_DMA_TX3:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	switch (cpu_dai->id) {
+	case LPI_MI2S_RX_0:
+	case TX_CODEC_DMA_TX_0:
+	case TX_CODEC_DMA_TX_1:
+	case TX_CODEC_DMA_TX_2:
+	case TX_CODEC_DMA_TX_3:
+	case VA_CODEC_DMA_TX_1:
+		return true;
+	default:
+		return false;
+	}
+}
+
 int qcom_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 			    struct snd_soc_jack *jack, bool *jack_setup)
 {
-	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
 	struct snd_soc_card *card = rtd->card;
 	int rval, i;
@@ -487,26 +513,8 @@ int qcom_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 	if (rval)
 		return rval;
 
-	if (qcom_snd_is_dsp_bypass_link(rtd)) {
-		switch (cpu_dai->id) {
-		case LPASS_CDC_DMA_TX0 ... LPASS_CDC_DMA_TX3:
-			break;
-		default:
-			return 0;
-		}
-	} else {
-		switch (cpu_dai->id) {
-		case LPI_MI2S_RX_0:
-		case TX_CODEC_DMA_TX_0:
-		case TX_CODEC_DMA_TX_1:
-		case TX_CODEC_DMA_TX_2:
-		case TX_CODEC_DMA_TX_3:
-		case VA_CODEC_DMA_TX_1:
-			break;
-		default:
-			return 0;
-		}
-	}
+	if (!qcom_snd_is_wcd_jack_link(rtd))
+		return 0;
 
 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
 		rval = snd_soc_component_set_jack(codec_dai->component,
