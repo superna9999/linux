@@ -1114,7 +1114,7 @@ static struct regmap_config lpass_rxtx_regmap_config = {
 	.writeable_reg = lpass_rxtx_regmap_writeable,
 	.readable_reg = lpass_rxtx_regmap_readable,
 	.volatile_reg = lpass_rxtx_regmap_volatile,
-	.cache_type = REGCACHE_FLAT,
+	.cache_type = REGCACHE_MAPLE,
 };
 
 static struct regmap_config lpass_va_regmap_config = {
@@ -1125,7 +1125,7 @@ static struct regmap_config lpass_va_regmap_config = {
 	.writeable_reg = lpass_va_regmap_writeable,
 	.readable_reg = lpass_va_regmap_readable,
 	.volatile_reg = lpass_va_regmap_volatile,
-	.cache_type = REGCACHE_FLAT,
+	.cache_type = REGCACHE_MAPLE,
 };
 
 static struct regmap_config lpass_wsa_regmap_config = {
@@ -1136,7 +1136,7 @@ static struct regmap_config lpass_wsa_regmap_config = {
 	.writeable_reg = lpass_wsa_regmap_writeable,
 	.readable_reg = lpass_wsa_regmap_readable,
 	.volatile_reg = lpass_wsa_regmap_volatile,
-	.cache_type = REGCACHE_FLAT,
+	.cache_type = REGCACHE_MAPLE,
 };
 
 static unsigned int of_lpass_cpu_parse_sd_lines(struct device *dev,

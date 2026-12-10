@@ -731,8 +731,19 @@ static int lpass_platform_pcmops_hw_free(struct snd_soc_component *component,
 	struct regmap *map;
 	unsigned int dai_id = cpu_dai->driver->id;
 
-	if (is_cdc_dma_port(dai_id))
-		return 0;
+	if (is_cdc_dma_port(dai_id)) {
+		struct lpaif_dmactl *dmactl = __lpass_get_dmactl_handle(substream, component);
+		int id = __lpass_get_id(substream, component);
+
+		/* Prepare enables the DMA, disable it if the stream wasn't started */
+		ret = regmap_fields_write(dmactl->enable, id, LPAIF_DMACTL_ENABLE_OFF);
+		if (ret)
+			dev_err(soc_runtime->dev, "error writing to rdmactl reg: %d\n",
+				ret);
+
+		return ret;
+	}
+
 	map = __lpass_get_regmap_handle(substream, component);
 
 	reg = LPAIF_DMACTL_REG(v, pcm_data->dma_ch, substream->stream, dai_id);
@@ -1478,9 +1489,80 @@ static int lpass_platform_pcm_new(struct snd_soc_component *component,
 					    component->dev, size);
 }
 
+struct lpass_cdc_dma_pm {
+	struct regmap *map;
+	int irq;
+	struct snd_pcm_substream **substreams;
+	unsigned int num_substreams;
+};
+
+#define LPASS_CDC_DMA_PM(_drvdata, _name) {				\
+	.map = (_drvdata)->_name##_lpaif_map,				\
+	.irq = (_drvdata)->_name##if_irq,				\
+	.substreams = (_drvdata)->_name##_substream,			\
+	.num_substreams = ARRAY_SIZE((_drvdata)->_name##_substream),	\
+}
+
+static void lpass_platform_cdc_dma_suspend(struct snd_soc_component *component,
+					   const struct lpass_cdc_dma_pm *pm)
+{
+	struct snd_pcm_substream *substream;
+	struct lpaif_dmactl *dmactl;
+	unsigned int ch;
+	int ret;
+
+	if (!pm->map)
+		return;
+
+	/* The interrupt handler can't access the registers in cache only mode */
+	disable_irq(pm->irq);
+
+	/*
+	 * Running streams are already stopped, but the prepared ones keep the
+	 * DMA enabled since prepare. Disable it so regcache_sync() doesn't
+	 * enable it before restoring the buffer registers, and so the next
+	 * start writes the enable bit again.
+	 */
+	for (ch = 0; ch < pm->num_substreams; ch++) {
+		substream = pm->substreams[ch];
+		if (!substream)
+			continue;
+
+		dmactl = __lpass_get_dmactl_handle(substream, component);
+		ret = regmap_fields_write(dmactl->enable,
+					  __lpass_get_id(substream, component),
+					  LPAIF_DMACTL_ENABLE_OFF);
+		if (ret)
+			dev_err(component->dev, "error writing to rdmactl reg: %d\n",
+				ret);
+	}
+
+	regcache_cache_only(pm->map, true);
+	regcache_mark_dirty(pm->map);
+}
+
+static int lpass_platform_cdc_dma_resume(const struct lpass_cdc_dma_pm *pm)
+{
+	int ret;
+
+	if (!pm->map)
+		return 0;
+
+	regcache_cache_only(pm->map, false);
+	ret = regcache_sync(pm->map);
+	enable_irq(pm->irq);
+
+	return ret;
+}
+
 static int lpass_platform_pcmops_suspend(struct snd_soc_component *component)
 {
 	struct lpass_data *drvdata = snd_soc_component_get_drvdata(component);
+	const struct lpass_cdc_dma_pm cdc_dma_pm[] = {
+		LPASS_CDC_DMA_PM(drvdata, rxtx),
+		LPASS_CDC_DMA_PM(drvdata, va),
+		LPASS_CDC_DMA_PM(drvdata, wsa),
+	};
 	struct regmap *map;
 	int i;
 
@@ -1498,14 +1580,31 @@ static int lpass_platform_pcmops_suspend(struct snd_soc_component *component)
 		regcache_mark_dirty(map);
 	}
 
+	for (i = 0; i < ARRAY_SIZE(cdc_dma_pm); i++)
+		lpass_platform_cdc_dma_suspend(component, &cdc_dma_pm[i]);
+
 	return 0;
 }
 
 static int lpass_platform_pcmops_resume(struct snd_soc_component *component)
 {
 	struct lpass_data *drvdata = snd_soc_component_get_drvdata(component);
+	const struct lpass_cdc_dma_pm cdc_dma_pm[] = {
+		LPASS_CDC_DMA_PM(drvdata, rxtx),
+		LPASS_CDC_DMA_PM(drvdata, va),
+		LPASS_CDC_DMA_PM(drvdata, wsa),
+	};
 	struct regmap *map;
-	int i, ret;
+	int i, ret = 0, err;
+
+	/* Always resume all the codec DMA maps to re-enable their interrupt */
+	for (i = 0; i < ARRAY_SIZE(cdc_dma_pm); i++) {
+		err = lpass_platform_cdc_dma_resume(&cdc_dma_pm[i]);
+		if (err && !ret)
+			ret = err;
+	}
+	if (ret)
+		return ret;
 
 	if (drvdata->hdmi_port_enable) {
 		map = drvdata->hdmiif_map;
