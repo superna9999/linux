@@ -5,6 +5,7 @@
 #include <dt-bindings/sound/qcom,lpass.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/of_platform.h>
 #include <sound/jack.h>
 #include <linux/input-event-codes.h>
 #include <sound/pcm.h>
@@ -365,6 +366,26 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_snd_parse_of);
+
+/*
+ * Must be called after qcom_snd_parse_of() which only succeeds once the cpu
+ * dai component of each link is registered.
+ */
+bool qcom_snd_is_lpass_cpu_dai_link(struct snd_soc_dai_link *link)
+{
+	struct platform_device *pdev;
+	bool ret;
+
+	pdev = of_find_device_by_node(link->cpus->of_node);
+	if (!pdev)
+		return false;
+
+	ret = !!snd_soc_component_lookup(&pdev->dev, "lpass-cpu");
+	put_device(&pdev->dev);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_snd_is_lpass_cpu_dai_link);
 
 int qcom_snd_chmap_to_q6(unsigned int pos)
 {
