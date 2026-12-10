@@ -1449,6 +1449,11 @@ static int lpass_platform_pcm_new(struct snd_soc_component *component,
 static int lpass_platform_pcmops_suspend(struct snd_soc_component *component)
 {
 	struct lpass_data *drvdata = snd_soc_component_get_drvdata(component);
+	struct regmap *cdc_dma_maps[] = {
+		drvdata->rxtx_lpaif_map,
+		drvdata->va_lpaif_map,
+		drvdata->wsa_lpaif_map,
+	};
 	struct regmap *map;
 	int i;
 
@@ -1466,12 +1471,25 @@ static int lpass_platform_pcmops_suspend(struct snd_soc_component *component)
 		regcache_mark_dirty(map);
 	}
 
+	for (i = 0; i < ARRAY_SIZE(cdc_dma_maps); i++) {
+		map = cdc_dma_maps[i];
+		if (!map)
+			continue;
+		regcache_cache_only(map, true);
+		regcache_mark_dirty(map);
+	}
+
 	return 0;
 }
 
 static int lpass_platform_pcmops_resume(struct snd_soc_component *component)
 {
 	struct lpass_data *drvdata = snd_soc_component_get_drvdata(component);
+	struct regmap *cdc_dma_maps[] = {
+		drvdata->rxtx_lpaif_map,
+		drvdata->va_lpaif_map,
+		drvdata->wsa_lpaif_map,
+	};
 	struct regmap *map;
 	int i, ret;
 
@@ -1487,6 +1505,16 @@ static int lpass_platform_pcmops_resume(struct snd_soc_component *component)
 		if (!drvdata->lpaif[i].drvdata)
 			continue;
 		map = drvdata->lpaif[i].map;
+		regcache_cache_only(map, false);
+		ret = regcache_sync(map);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(cdc_dma_maps); i++) {
+		map = cdc_dma_maps[i];
+		if (!map)
+			continue;
 		regcache_cache_only(map, false);
 		ret = regcache_sync(map);
 		if (ret)
