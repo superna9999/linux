@@ -5,6 +5,7 @@
 #include <dt-bindings/sound/qcom,lpass.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <sound/jack.h>
 #include <linux/input-event-codes.h>
 #include <sound/pcm.h>
@@ -365,6 +366,26 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_snd_parse_of);
+
+/*
+ * Match the lpass-cpu cpu dai node compatible instead of looking up the
+ * lpass-cpu component, which can be unregistered at any time, to keep
+ * the result stable for the card lifetime.
+ */
+static const struct of_device_id qcom_snd_lpass_cpu_of_match[] __maybe_unused = {
+	{ .compatible = "qcom,lpass-cpu" },
+	{ .compatible = "qcom,apq8016-lpass-cpu" },
+	{ .compatible = "qcom,sc7180-lpass-cpu" },
+	{ .compatible = "qcom,sc7280-lpass-cpu" },
+	{ .compatible = "qcom,sm8650-lpass-cpu" },
+	{}
+};
+
+bool qcom_snd_is_lpass_cpu_dai_link(struct snd_soc_dai_link *link)
+{
+	return of_match_node(qcom_snd_lpass_cpu_of_match, link->cpus->of_node);
+}
+EXPORT_SYMBOL_GPL(qcom_snd_is_lpass_cpu_dai_link);
 
 int qcom_snd_chmap_to_q6(unsigned int pos)
 {
