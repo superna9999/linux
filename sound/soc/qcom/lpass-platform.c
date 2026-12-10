@@ -275,6 +275,7 @@ static int lpass_platform_pcmops_open(struct snd_soc_component *component,
 	struct lpass_data *drvdata = snd_soc_component_get_drvdata(component);
 	const struct lpass_variant *v = drvdata->variant;
 	int ret, dma_ch, dir = substream->stream;
+	struct snd_pcm_substream **slot = NULL;
 	struct lpass_pcm_data *data;
 	struct regmap *map;
 	unsigned int dai_id = cpu_dai->driver->id;
@@ -302,25 +303,25 @@ static int lpass_platform_pcmops_open(struct snd_soc_component *component,
 	case MI2S_SENARY ... MI2S_SEPTENARY:
 		port_id = mi2s_port_id(dai_id);
 		map = drvdata->mi2s_lpaif[port_id]->map;
-		drvdata->mi2s_lpaif[port_id]->substream[dma_ch] = substream;
+		slot = &drvdata->mi2s_lpaif[port_id]->substream[dma_ch];
 		break;
 	case LPASS_DP_RX:
 		map = drvdata->hdmiif_map;
-		drvdata->hdmi_substream[dma_ch] = substream;
+		slot = &drvdata->hdmi_substream[dma_ch];
 		break;
 	case LPASS_CDC_DMA_RX0 ... LPASS_CDC_DMA_RX9:
 	case LPASS_CDC_DMA_TX0 ... LPASS_CDC_DMA_TX8:
 		map = drvdata->rxtx_lpaif_map;
-		drvdata->rxtx_substream[dma_ch] = substream;
+		slot = &drvdata->rxtx_substream[dma_ch];
 		break;
 	case LPASS_CDC_DMA_VA_TX0 ... LPASS_CDC_DMA_VA_TX8:
 		map = drvdata->va_lpaif_map;
-		drvdata->va_substream[dma_ch] = substream;
+		slot = &drvdata->va_substream[dma_ch];
 		break;
 	case LPASS_CDC_DMA_WSA_RX0 ... LPASS_CDC_DMA_WSA_RX9:
 	case LPASS_CDC_DMA_WSA_TX0 ... LPASS_CDC_DMA_WSA_TX8:
 		map = drvdata->wsa_lpaif_map;
-		drvdata->wsa_substream[dma_ch] = substream;
+		slot = &drvdata->wsa_substream[dma_ch];
 		break;
 	default:
 		break;
@@ -376,6 +377,13 @@ static int lpass_platform_pcmops_open(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
+	/*
+	 * Publish the substream to the interrupt handlers only once the
+	 * channel and the runtime are initialized.
+	 */
+	if (slot)
+		WRITE_ONCE(*slot, substream);
+
 	return 0;
 }
 
@@ -390,6 +398,7 @@ static int lpass_platform_pcmops_close(struct snd_soc_component *component,
 	struct lpass_pcm_data *data;
 	unsigned int dai_id = cpu_dai->driver->id;
 	unsigned int port_id;
+	int irq = 0;
 
 	data = runtime->private_data;
 
@@ -397,25 +406,34 @@ static int lpass_platform_pcmops_close(struct snd_soc_component *component,
 	case MI2S_PRIMARY ... MI2S_QUINARY:
 	case MI2S_SENARY ... MI2S_SEPTENARY:
 		port_id = mi2s_port_id(dai_id);
-		drvdata->mi2s_lpaif[port_id]->substream[data->dma_ch] = NULL;
+		WRITE_ONCE(drvdata->mi2s_lpaif[port_id]->substream[data->dma_ch], NULL);
+		irq = drvdata->mi2s_lpaif[port_id]->irq;
 		break;
 	case LPASS_DP_RX:
-		drvdata->hdmi_substream[data->dma_ch] = NULL;
+		WRITE_ONCE(drvdata->hdmi_substream[data->dma_ch], NULL);
+		irq = drvdata->hdmiif_irq;
 		break;
 	case LPASS_CDC_DMA_RX0 ... LPASS_CDC_DMA_RX9:
 	case LPASS_CDC_DMA_TX0 ... LPASS_CDC_DMA_TX8:
-		drvdata->rxtx_substream[data->dma_ch] = NULL;
+		WRITE_ONCE(drvdata->rxtx_substream[data->dma_ch], NULL);
+		irq = drvdata->rxtxif_irq;
 		break;
 	case LPASS_CDC_DMA_VA_TX0 ... LPASS_CDC_DMA_VA_TX8:
-		drvdata->va_substream[data->dma_ch] = NULL;
+		WRITE_ONCE(drvdata->va_substream[data->dma_ch], NULL);
+		irq = drvdata->vaif_irq;
 		break;
 	case LPASS_CDC_DMA_WSA_RX0 ... LPASS_CDC_DMA_WSA_RX9:
 	case LPASS_CDC_DMA_WSA_TX0 ... LPASS_CDC_DMA_WSA_TX8:
-		drvdata->wsa_substream[data->dma_ch] = NULL;
+		WRITE_ONCE(drvdata->wsa_substream[data->dma_ch], NULL);
+		irq = drvdata->wsaif_irq;
 		break;
 	default:
 		break;
 	}
+
+	/* Wait for a running interrupt handler still using the substream */
+	if (irq > 0)
+		synchronize_irq(irq);
 
 	if (v->free_dma_channel)
 		v->free_dma_channel(drvdata, data->dma_ch, dai_id);
@@ -1202,13 +1220,18 @@ static irqreturn_t lpass_platform_lpaif_irq(int irq, void *data)
 
 	/* Handle per channel interrupts */
 	for (chan = 0; chan < LPASS_MAX_DMA_CHANNELS; chan++) {
-		if (irqs & LPAIF_IRQ_ALL(chan) && lpaif->substream[chan]) {
-			rv = lpass_dma_interrupt_handler(
-						lpaif->substream[chan],
-						drvdata, chan, irqs);
-			if (rv != IRQ_HANDLED)
-				return rv;
-		}
+		struct snd_pcm_substream *substream;
+
+		if (!(irqs & LPAIF_IRQ_ALL(chan)))
+			continue;
+
+		substream = READ_ONCE(lpaif->substream[chan]);
+		if (!substream)
+			continue;
+
+		rv = lpass_dma_interrupt_handler(substream, drvdata, chan, irqs);
+		if (rv != IRQ_HANDLED)
+			return rv;
 	}
 
 	return IRQ_HANDLED;
@@ -1230,16 +1253,20 @@ static irqreturn_t lpass_platform_hdmiif_irq(int irq, void *data)
 
 	/* Handle per channel interrupts */
 	for (chan = 0; chan < LPASS_MAX_HDMI_DMA_CHANNELS; chan++) {
-		if (irqs & (LPAIF_IRQ_ALL(chan) | LPAIF_IRQ_HDMI_REQ_ON_PRELOAD(chan) |
-				LPAIF_IRQ_HDMI_METADONE |
-				LPAIF_IRQ_HDMI_SDEEP_AUD_DIS(chan))
-			&& drvdata->hdmi_substream[chan]) {
-			rv = lpass_dma_interrupt_handler(
-						drvdata->hdmi_substream[chan],
-						drvdata, chan, irqs);
-			if (rv != IRQ_HANDLED)
-				return rv;
-		}
+		struct snd_pcm_substream *substream;
+
+		if (!(irqs & (LPAIF_IRQ_ALL(chan) | LPAIF_IRQ_HDMI_REQ_ON_PRELOAD(chan) |
+			      LPAIF_IRQ_HDMI_METADONE |
+			      LPAIF_IRQ_HDMI_SDEEP_AUD_DIS(chan))))
+			continue;
+
+		substream = READ_ONCE(drvdata->hdmi_substream[chan]);
+		if (!substream)
+			continue;
+
+		rv = lpass_dma_interrupt_handler(substream, drvdata, chan, irqs);
+		if (rv != IRQ_HANDLED)
+			return rv;
 	}
 	return IRQ_HANDLED;
 }
@@ -1254,16 +1281,25 @@ static irqreturn_t lpass_platform_rxtxif_irq(int irq, void *data)
 
 	rv = regmap_read(drvdata->rxtx_lpaif_map,
 			LPAIF_RXTX_IRQSTAT_REG(v, LPAIF_IRQ_PORT_HOST), &irqs);
+	if (rv) {
+		pr_err("error reading from rxtx irqstat reg: %d\n", rv);
+		return IRQ_NONE;
+	}
 
 	/* Handle per channel interrupts */
 	for (chan = 0; chan < LPASS_MAX_CDC_DMA_CHANNELS; chan++) {
-		if (irqs & LPAIF_IRQ_ALL(chan) && drvdata->rxtx_substream[chan]) {
-			rv = lpass_dma_interrupt_handler(
-						drvdata->rxtx_substream[chan],
-						drvdata, chan, irqs);
-			if (rv != IRQ_HANDLED)
-				return rv;
-		}
+		struct snd_pcm_substream *substream;
+
+		if (!(irqs & LPAIF_IRQ_ALL(chan)))
+			continue;
+
+		substream = READ_ONCE(drvdata->rxtx_substream[chan]);
+		if (!substream)
+			continue;
+
+		rv = lpass_dma_interrupt_handler(substream, drvdata, chan, irqs);
+		if (rv != IRQ_HANDLED)
+			return rv;
 	}
 
 	return IRQ_HANDLED;
@@ -1279,16 +1315,25 @@ static irqreturn_t lpass_platform_vaif_irq(int irq, void *data)
 
 	rv = regmap_read(drvdata->va_lpaif_map,
 			LPAIF_VA_IRQSTAT_REG(v, LPAIF_IRQ_PORT_HOST), &irqs);
+	if (rv) {
+		pr_err("error reading from va irqstat reg: %d\n", rv);
+		return IRQ_NONE;
+	}
 
 	/* Handle per channel interrupts */
 	for (chan = 0; chan < LPASS_MAX_VA_CDC_DMA_CHANNELS; chan++) {
-		if (irqs & LPAIF_IRQ_ALL(chan) && drvdata->va_substream[chan]) {
-			rv = lpass_dma_interrupt_handler(
-						drvdata->va_substream[chan],
-						drvdata, chan, irqs);
-			if (rv != IRQ_HANDLED)
-				return rv;
-		}
+		struct snd_pcm_substream *substream;
+
+		if (!(irqs & LPAIF_IRQ_ALL(chan)))
+			continue;
+
+		substream = READ_ONCE(drvdata->va_substream[chan]);
+		if (!substream)
+			continue;
+
+		rv = lpass_dma_interrupt_handler(substream, drvdata, chan, irqs);
+		if (rv != IRQ_HANDLED)
+			return rv;
 	}
 	return IRQ_HANDLED;
 }
@@ -1310,13 +1355,18 @@ static irqreturn_t lpass_platform_wsaif_irq(int irq, void *data)
 
 	/* Handle per channel interrupts */
 	for (chan = 0; chan < LPASS_MAX_CDC_DMA_CHANNELS; chan++) {
-		if (irqs & LPAIF_IRQ_ALL(chan) && drvdata->wsa_substream[chan]) {
-			rv = lpass_dma_interrupt_handler(
-						drvdata->wsa_substream[chan],
-						drvdata, chan, irqs);
-			if (rv != IRQ_HANDLED)
-				return rv;
-		}
+		struct snd_pcm_substream *substream;
+
+		if (!(irqs & LPAIF_IRQ_ALL(chan)))
+			continue;
+
+		substream = READ_ONCE(drvdata->wsa_substream[chan]);
+		if (!substream)
+			continue;
+
+		rv = lpass_dma_interrupt_handler(substream, drvdata, chan, irqs);
+		if (rv != IRQ_HANDLED)
+			return rv;
 	}
 
 	return IRQ_HANDLED;
