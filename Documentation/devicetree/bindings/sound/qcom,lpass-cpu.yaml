@@ -57,7 +57,7 @@ properties:
 
   iommus:
     minItems: 2
-    maxItems: 3
+    maxItems: 4
     description: Phandle to apps_smmu node with sid mask
 
   dma-coherent: true
